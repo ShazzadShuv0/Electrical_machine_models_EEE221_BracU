@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Variac / Autotransformer Lab</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #0a0a0c; color: #e0e0e0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        canvas { display: block; }
+
+        /* UI Overlay */
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            width: 320px;
+            background: rgba(15, 15, 20, 0.85);
+            padding: 20px;
+            border-radius: 8px;
+            border-left: 4px solid #f1c40f;
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        #graph-panel {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 350px;
+            background: rgba(15, 15, 20, 0.9);
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid #333;
+            z-index: 10;
+        }
+
+        .stat-line { display: flex; justify-content: space-between; margin-bottom: 8px; font-family: 'Courier New', monospace; font-size: 14px; }
+        .label { color: #aaa; }
+        .value { color: #f1c40f; font-weight: bold; }
+        .unit { color: #888; margin-left: 4px; }
+        h2 { margin: 0 0 15px 0; font-size: 18px; color: #fff; text-transform: uppercase; letter-spacing: 1px; }
+        
+        #phasor-container { text-align: center; margin-top: 10px; border-top: 1px solid #444; padding-top: 10px; }
+        canvas#phasorCanvas { background: #111; border-radius: 50%; margin: 0 auto; }
+        
+        .equation { font-style: italic; color: #4db8ff; margin-bottom: 15px; font-size: 13px; }
+    </style>
+</head>
+<body>
+
+    <div id="hud">
+        <h2>Variac Parameters</h2>
+        <div class="equation">V<sub>out</sub> = (N<sub>tap</sub> / N<sub>total</sub>) × V<sub>in</sub></div>
+        
+        <div class="stat-line"><span class="label">Input Voltage:</span> <span><span id="v-in" class="value">240</span><span class="unit">V</span></span></div>
+        <div class="stat-line"><span class="label">Output Voltage:</span> <span><span id="v-out" class="value">120</span><span class="unit">V</span></span></div>
+        <div class="stat-line"><span class="label">Input Current (I₁):</span> <span><span id="i-in" class="value">0.0</span><span class="unit">A</span></span></div>
+        <div class="stat-line"><span class="label">Load Current (I₂):</span> <span><span id="i-load" class="value">0.0</span><span class="unit">A</span></span></div>
+        <div class="stat-line"><span class="label">Common Current:</span> <span><span id="i-comm" class="value">0.0</span><span class="unit">A</span></span></div>
+        <hr style="border:0; border-top:1px solid #333; margin: 10px 0;">
+        <div class="stat-line"><span class="label">Output Power:</span> <span><span id="p-out" class="value">0.0</span><span class="unit">W</span></span></div>
+        <div class="stat-line"><span class="label">Copper Loss:</span> <span><span id="p-loss" class="value">0.0</span><span class="unit">W</span></span></div>
+        <div class="stat-line"><span class="label">Efficiency:</span> <span><span id="eff" class="value">0.0</span><span class="unit">%</span></span></div>
+    </div>
+
+    <div id="graph-panel">
+        <canvas id="waveCanvas" width="320" height="120"></canvas>
+        <div id="phasor-container">
+            <canvas id="phasorCanvas" width="180" height="180"></canvas>
+            <div style="font-size: 11px; color: #888; margin-top: 5px;">PHASOR DIAGRAM (V<sub>in</sub>, V<sub>out</sub>, I<sub>load</sub>)</div>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // --- Configuration & Constants ---
+        const params = {
+            vIn: 240,
+            freq: 60,
+            totalTurns: 300,
+            tapPercent: 50,
+            rLoad: 50,
+            xLoad: 0,
+            windingRes: 0.5,
+            showCurrent: true,
+            paused: false
+        };
+
+        let scene, camera, renderer, controls, clock;
+        let core, winding, tapBrush, inputWires, loadWires;
+        let pCanvas, pCtx, wCanvas, wCtx;
+        let particles = [];
+        let waveData = [];
+
+        init();
+        animate();
+
+        function init() {
+            // Scene Setup
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(8, 6, 8);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            // Lights
+            const ambientLight = new THREE.AmbientLight(0x404040, 2);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 3);
+            dirLight.position.set(5, 10, 7);
+            dirLight.castShadow = true;
+            scene.add(dirLight);
+
+            // 2D Canvases
+            pCanvas = document.getElementById('phasorCanvas');
+            pCtx = pCanvas.getContext('2d');
+            wCanvas = document.getElementById('waveCanvas');
+            wCtx = wCanvas.getContext('2d');
+
+            createModels();
+            createGUI();
+            clock = new THREE.Clock();
+
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function createModels() {
+            // 1. Toroidal Core
+            const coreGeom = new THREE.TorusGeometry(3, 0.8, 32, 64);
+            const coreMat = new THREE.MeshStandardMaterial({ 
+                color: 0x222225, 
+                metalness: 0.8, 
+                roughness: 0.4 
+            });
+            core = new THREE.Mesh(coreGeom, coreMat);
+            core.rotation.x = Math.PI / 2;
+            core.receiveShadow = true;
+            scene.add(core);
+
+            // 2. Winding (Helical path around torus)
+            updateWinding();
+
+            // 3. Tap Brush
+            const brushGeom = new THREE.BoxGeometry(0.4, 0.6, 0.4);
+            const brushMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.9 });
+            tapBrush = new THREE.Mesh(brushGeom, brushMat);
+            scene.add(tapBrush);
+
+            // 4. Current Particles
+            const partGeom = new THREE.SphereGeometry(0.05, 8, 8);
+            for(let i=0; i<40; i++) {
+                const p = new THREE.Mesh(partGeom, new THREE.MeshBasicMaterial({color: 0xffff00}));
+                particles.push({ mesh: p, t: Math.random(), section: 'common' });
+                scene.add(p);
+            }
+        }
+
+        function updateWinding() {
+            if (winding) scene.remove(winding);
+            
+            const turns = params.totalTurns;
+            const points = [];
+            const R = 3; // Torus major radius
+            const r = 0.95; // Radius to wrap around core
+
+            for (let i = 0; i <= 1000; i++) {
+                const phi = (i / 1000) * Math.PI * 2; // Angle around torus
+                const theta = phi * turns; // Wrap angle
+                
+                const x = (R + r * Math.cos(theta)) * Math.cos(phi);
+                const y = r * Math.sin(theta);
+                const z = (R + r * Math.cos(theta)) * Math.sin(phi);
+                points.push(new THREE.Vector3(x, y, z));
+            }
+
+            const curve = new THREE.CatmullRomCurve3(points);
+            const geometry = new THREE.TubeGeometry(curve, 1000, 0.03, 6, false);
+            const material = new THREE.MeshStandardMaterial({ color: 0xb87333, metalness: 0.7, roughness: 0.3 });
+            winding = new THREE.Mesh(geometry, material);
+            scene.add(winding);
+        }
+
+        function createGUI() {
+            const gui = new GUI();
+            const elec = gui.addFolder('Electrical Controls');
+            elec.add(params, 'vIn', 0, 240).name('Input Voltage (V)');
+            elec.add(params, 'tapPercent', 0, 100).name('Tap Position %');
+            elec.add(params, 'rLoad', 1, 200).name('Load R (Ω)');
+            elec.add(params, 'xLoad', -100, 100).name('Load X (jΩ)');
+            elec.add(params, 'freq', 1, 60).name('Frequency (Hz)');
+            
+            const display = gui.addFolder('Display');
+            display.add(params, 'showCurrent').name('Show Current Flow');
+            display.add(params, 'paused').name('Pause Animation');
+            
+            gui.add({ reset: () => camera.position.set(8, 6, 8) }, 'reset').name('Reset Camera');
+        }
+
+        function updateElectrical() {
+            const a = params.tapPercent / 100;
+            const V_out = params.vIn * a;
+            
+            // Complex Impedance
+            const Z_mag = Math.sqrt(params.rLoad**2 + params.xLoad**2);
+            const Z_angle = Math.atan2(params.xLoad, params.rLoad);
+            
+            const I_load = Z_mag > 0 ? V_out / Z_mag : 0;
+            const I_in = I_load * a; // Power balance: V1*I1 = V2*I2
+            
+            // Common winding current is the vector difference
+            // I_common = I_load - I_in (Assuming resistive for simple visualization logic)
+            const I_common = I_load * (1 - a);
+            const I_series = I_in;
+
+            // Losses
+            const p_loss = (I_series**2 * params.windingRes * (1-a)) + (I_common**2 * params.windingRes * a);
+            const p_out = V_out * I_load * Math.cos(Z_angle);
+            const eff = p_out > 0 ? (p_out / (p_out + p_loss)) * 100 : 0;
+
+            // Update UI
+            document.getElementById('v-in').innerText = params.vIn.toFixed(0);
+            document.getElementById('v-out').innerText = V_out.toFixed(1);
+            document.getElementById('i-in').innerText = I_in.toFixed(2);
+            document.getElementById('i-load').innerText = I_load.toFixed(2);
+            document.getElementById('i-comm').innerText = I_common.toFixed(2);
+            document.getElementById('p-out').innerText = p_out.toFixed(1);
+            document.getElementById('p-loss').innerText = p_loss.toFixed(1);
+            document.getElementById('eff').innerText = eff.toFixed(1);
+
+            return { a, V_out, I_load, I_in, I_common, Z_angle };
+        }
+
+        function drawPhasors(data) {
+            pCtx.clearRect(0, 0, 180, 180);
+            const cx = 90, cy = 90;
+            
+            // Grid
+            pCtx.strokeStyle = '#222';
+            pCtx.beginPath(); pCtx.arc(cx, cy, 80, 0, Math.PI*2); pCtx.stroke();
+
+            const drawVector = (angle, mag, color, label, scale = 1) => {
+                const len = Math.min(mag * scale, 80);
+                const x = cx + Math.cos(angle) * len;
+                const y = cy - Math.sin(angle) * len;
+                
+                pCtx.strokeStyle = color;
+                pCtx.lineWidth = 3;
+                pCtx.beginPath();
+                pCtx.moveTo(cx, cy);
+                pCtx.lineTo(x, y);
+                pCtx.stroke();
+                
+                // Arrowhead
+                pCtx.fillStyle = color;
+                pCtx.font = '10px Arial';
+                pCtx.fillText(label, x + 5, y);
+            };
+
+            drawVector(0, params.vIn, '#4db8ff', 'Vin', 0.3);
+            drawVector(0, data.V_out, '#f1c40f', 'Vout', 0.3);
+            drawVector(-data.Z_angle, data.I_load, '#ff4d4d', 'Iload', 10);
+        }
+
+        function drawWaves(data, time) {
+            wCtx.clearRect(0, 0, 320, 120);
+            wCtx.strokeStyle = '#444';
+            wCtx.beginPath(); wCtx.moveTo(0, 60); wCtx.lineTo(320, 60); wCtx.stroke();
+
+            const drawSine = (amp, color, offsetAngle = 0) => {
+                wCtx.strokeStyle = color;
+                wCtx.beginPath();
+                for(let x = 0; x < 320; x++) {
+                    const t = x / 50 + time * params.freq * 0.1;
+                    const y = 60 + Math.sin(t + offsetAngle) * (amp * 0.2);
+                    if(x===0) wCtx.moveTo(x,y); else wCtx.lineTo(x,y);
+                }
+                wCtx.stroke();
+            };
+
+            drawSine(params.vIn, '#4db8ff');
+            drawSine(data.V_out, '#f1c40f');
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            if (!params.paused) {
+                const data = updateElectrical();
+                
+                // Position Tap Brush
+                const tapAngle = (params.tapPercent / 100) * Math.PI * 2;
+                tapBrush.position.set(
+                    (3 + 1.1) * Math.cos(tapAngle),
+                    0,
+                    (3 + 1.1) * Math.sin(tapAngle)
+                );
+                tapBrush.rotation.y = -tapAngle;
+
+                // Animate Current
+                particles.forEach((p, i) => {
+                    p.t += dt * params.freq * 0.05;
+                    if(p.t > 1) p.t = 0;
+                    
+                    // Logic: Common winding is 0 to Tap, Series is Tap to End
+                    const isCommon = i < (40 * (params.tapPercent/100));
+                    const start = isCommon ? 0 : (params.tapPercent / 100);
+                    const end = isCommon ? (params.tapPercent / 100) : 1;
+                    const currentT = start + p.t * (end - start);
+
+                    const phi = currentT * Math.PI * 2;
+                    const theta = phi * params.totalTurns;
+                    const R = 3, r = 1.05;
+                    p.mesh.position.set(
+                        (R + r * Math.cos(theta)) * Math.cos(phi),
+                        r * Math.sin(theta),
+                        (R + r * Math.cos(theta)) * Math.sin(phi)
+                    );
+
+                    // Particle brightness based on phase
+                    const phase = Math.sin(time * 2 * Math.PI * params.freq);
+                    p.mesh.material.opacity = Math.abs(phase);
+                    p.mesh.visible = params.showCurrent && params.vIn > 0;
+                    
+                    // Scale particle by current magnitude
+                    const mag = isCommon ? data.I_common : data.I_in;
+                    p.mesh.scale.setScalar(0.5 + mag * 0.2);
+                    p.mesh.material.color.setHSL(isCommon ? 0.1 : 0.0, 1, 0.5);
+                });
+
+                drawPhasors(data);
+                drawWaves(data, time);
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+    </script>
+</body>
+</html>

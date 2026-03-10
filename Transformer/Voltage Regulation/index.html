@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Transformer Lab: Voltage Regulation (Industrial White)</title>
+    <style>
+        :root {
+            --bg-color: #f0f2f5;
+            --panel-bg: rgba(255, 255, 255, 0.95);
+            --border-color: #d1d9e6;
+            --text-main: #2c3e50;
+            --text-muted: #7f8c8d;
+            --accent: #3498db;
+            --danger: #e74c3c;
+            --success: #27ae60;
+        }
+
+        body { margin: 0; overflow: hidden; background: var(--bg-color); color: var(--text-main); font-family: 'Segoe UI', system-ui, sans-serif; }
+        canvas { display: block; }
+
+        /* HUD Styling */
+        .hud {
+            position: absolute;
+            padding: 15px;
+            background: var(--panel-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        #calc-panel { top: 20px; left: 20px; width: 280px; border-top: 5px solid var(--accent); }
+        #phasor-panel { top: 20px; right: 20px; width: 300px; text-align: center; }
+        #graph-panel { bottom: 20px; right: 20px; width: 350px; }
+        
+        h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; color: var(--text-muted); letter-spacing: 1.5px; border-bottom: 1px solid var(--border-color); padding-bottom: 8px; }
+        .stat-line { display: flex; justify-content: space-between; margin-bottom: 6px; font-family: 'Consolas', monospace; font-size: 13px; }
+        .val { color: var(--text-main); font-weight: bold; }
+        .unit { color: var(--text-muted); margin-left: 3px; font-size: 11px; }
+
+        .res-text { color: var(--text-main); }
+        .ind-text { color: var(--accent); }
+        .cap-text { color: var(--success); }
+
+        #meter-container {
+            position: absolute;
+            bottom: 25px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 15px;
+        }
+        .meter {
+            background: white;
+            padding: 12px 20px;
+            border-radius: 8px;
+            border: 1px solid var(--border-color);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+            text-align: center;
+            min-width: 110px;
+        }
+        .meter-label { font-size: 9px; color: var(--text-muted); display: block; font-weight: bold; }
+        .meter-val { font-size: 22px; font-family: 'Courier New', monospace; color: #1a1a1a; font-weight: 900; }
+    </style>
+</head>
+<body>
+
+    <div id="calc-panel" class="hud">
+        <span id="load-label" class="res-text" style="font-size: 16px; font-weight: bold; margin-bottom:12px; display:block;">LAB STATUS: READY</span>
+        <h2>System Parameters</h2>
+        <div class="stat-line">Source (E₂): <span id="v-source" class="val">0.0</span><span class="unit">V</span></div>
+        <div class="stat-line">Load (V₂): <span id="v-load" class="val">0.0</span><span class="unit">V</span></div>
+        <div class="stat-line">Current (I₂): <span id="i-load" class="val">0.0</span><span class="unit">A</span></div>
+        <div class="stat-line" style="margin-top:10px; padding-top:10px; border-top: 1px dashed var(--border-color);">Regulation: <span id="v-reg" class="val" style="color:var(--danger)">0.0</span><span class="unit">%</span></div>
+        <div class="stat-line">Efficiency: <span id="eff" class="val">0.0</span><span class="unit">%</span></div>
+        <div class="stat-line">Power Factor: <span id="pf-val" class="val">1.00</span></div>
+    </div>
+
+    <div id="phasor-panel" class="hud">
+        <h2>Phasor Diagram</h2>
+        <canvas id="phasorCanvas" width="280" height="280"></canvas>
+    </div>
+
+    <div id="graph-panel" class="hud">
+        <h2>Live Waveforms</h2>
+        <canvas id="waveCanvas" width="320" height="150"></canvas>
+    </div>
+
+    <div id="meter-container">
+        <div class="meter"><span class="meter-label">VOLTAGE (V₂)</span><span id="m-v" class="meter-val">000.0</span></div>
+        <div class="meter"><span class="meter-label">CURRENT (I₂)</span><span id="m-i" class="meter-val">0.00</span></div>
+        <div class="meter"><span class="meter-label">POWER (W)</span><span id="m-p" class="meter-val">0000</span></div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.162.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.162.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // --- Logic & Config ---
+        const params = {
+            vSource: 230,
+            freq: 60,
+            ratedKVA: 15,
+            req: 1.2,
+            xeq: 3.5,
+            loadType: 'Resistive',
+            loadLevel: 75, 
+            powerFactor: 1.0,
+            showFlux: true,
+            paused: false
+        };
+
+        const colors = {
+            V2: '#2c3e50',
+            I2: '#3498db',
+            Drop: '#e74c3c',
+            Source: '#7f8c8d',
+            Resistive: '#ffffff',
+            Inductive: '#3498db',
+            Capacitive: '#27ae60'
+        };
+
+        let scene, camera, renderer, controls, clock;
+        let core, priCoil, secCoil, loadBlock, fluxParticles = [];
+        let pCanvas, pCtx, wCanvas, wCtx;
+        let results = { v2: 0, i2: 0, vr: 0, phi: 0, pReal: 0 };
+
+        init();
+        setupGUI();
+        animate();
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0xf0f2f5);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(10, 10, 15);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            // Lab Lighting
+            const ambient = new THREE.AmbientLight(0xffffff, 0.8);
+            scene.add(ambient);
+            const directional = new THREE.DirectionalLight(0xffffff, 1.2);
+            directional.position.set(5, 15, 5);
+            directional.castShadow = true;
+            scene.add(directional);
+
+            pCanvas = document.getElementById('phasorCanvas');
+            pCtx = pCanvas.getContext('2d');
+            wCanvas = document.getElementById('waveCanvas');
+            wCtx = wCanvas.getContext('2d');
+
+            createModels();
+            clock = new THREE.Clock();
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function createModels() {
+            // Core (Brushed Steel look)
+            const coreMat = new THREE.MeshStandardMaterial({ color: 0x95a5a6, metalness: 0.5, roughness: 0.2 });
+            core = new THREE.Group();
+            const limb = new THREE.BoxGeometry(1.2, 6, 1.2);
+            const yoke = new THREE.BoxGeometry(7, 1.2, 1.2);
+
+            const l1 = new THREE.Mesh(limb, coreMat); l1.position.x = -2.5;
+            const l2 = new THREE.Mesh(limb, coreMat); l2.position.x = 2.5;
+            const y1 = new THREE.Mesh(yoke, coreMat); y1.position.y = 2.5;
+            const y2 = new THREE.Mesh(yoke, coreMat); y2.position.y = -2.5;
+            core.add(l1, l2, y1, y2);
+            scene.add(core);
+
+            // Copper Coils
+            const coilMat = new THREE.MeshStandardMaterial({ color: 0xd35400, metalness: 0.8, roughness: 0.3 });
+            priCoil = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 4, 32), coilMat);
+            priCoil.position.x = -2.5;
+            scene.add(priCoil);
+
+            secCoil = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 4, 32), coilMat);
+            secCoil.position.x = 2.5;
+            scene.add(secCoil);
+
+            // Load Terminal
+            loadBlock = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 1.5), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+            loadBlock.position.set(7, -1.5, 0);
+            scene.add(loadBlock);
+
+            // Flux Flow
+            const pGeo = new THREE.SphereGeometry(0.06);
+            const pMat = new THREE.MeshBasicMaterial({ color: 0x3498db });
+            for(let i=0; i<35; i++) {
+                const p = new THREE.Mesh(pGeo, pMat);
+                fluxParticles.push({ mesh: p, t: i / 35 });
+                scene.add(p);
+            }
+        }
+
+        function calculateElectricals() {
+            const E2 = params.vSource;
+            const Irated = (params.ratedKVA * 1000) / E2;
+            const I2 = Irated * (params.loadLevel / 100);
+            
+            const phi = Math.acos(params.powerFactor) * (params.loadType === 'Inductive' ? 1 : (params.loadType === 'Capacitive' ? -1 : 0));
+            
+            // Phasor Solution for Load Voltage V2
+            // E2^2 = (V2 + I2*Req*cosPhi + I2*Xeq*sinPhi)^2 + (I2*Xeq*cosPhi - I2*Req*sinPhi)^2
+            // For educational purposes, using the standard approximate formula:
+            const vDropApprox = I2 * (params.req * Math.cos(phi) + params.xeq * Math.sin(phi));
+            const V2 = E2 - vDropApprox;
+
+            results.v2 = Math.max(0, V2);
+            results.i2 = I2;
+            results.phi = phi;
+            results.vr = ((E2 - V2) / V2) * 100;
+            results.pReal = V2 * I2 * Math.cos(phi);
+
+            // Update UI
+            document.getElementById('v-source').innerText = E2.toFixed(1);
+            document.getElementById('v-load').innerText = results.v2.toFixed(1);
+            document.getElementById('i-load').innerText = results.i2.toFixed(2);
+            document.getElementById('v-reg').innerText = results.vr.toFixed(2);
+            document.getElementById('pf-val').innerText = params.powerFactor.toFixed(2);
+            document.getElementById('m-v').innerText = results.v2.toFixed(1).padStart(5, '0');
+            document.getElementById('m-i').innerText = results.i2.toFixed(2);
+            document.getElementById('m-p').innerText = results.pReal.toFixed(0);
+        }
+
+        function drawPhasors() {
+            pCtx.clearRect(0,0,280,280);
+            const cx = 140, cy = 140;
+            const scale = 110 / params.vSource;
+
+            const drawVector = (angle, mag, color, label, sx = cx, sy = cy) => {
+                const x = sx + Math.cos(-angle) * mag * scale;
+                const y = sy + Math.sin(-angle) * mag * scale;
+                pCtx.strokeStyle = color; pCtx.lineWidth = 3;
+                pCtx.beginPath(); pCtx.moveTo(sx, sy); pCtx.lineTo(x, y); pCtx.stroke();
+                pCtx.fillStyle = color; pCtx.font = "bold 11px Arial";
+                pCtx.fillText(label, x + 5, y);
+                return {x, y};
+            };
+
+            // Grid lines
+            pCtx.setLineDash([5, 5]); pCtx.strokeStyle = '#d1d9e6';
+            pCtx.beginPath(); pCtx.moveTo(0,cy); pCtx.lineTo(280,cy); pCtx.moveTo(cx,0); pCtx.lineTo(cx,280); pCtx.stroke();
+            pCtx.setLineDash([]);
+
+            // V2 (Ref)
+            drawVector(0, results.v2, colors.V2, 'V₂');
+            // I2 (Scaled for visibility)
+            drawVector(results.phi, results.i2 * 5, colors.I2, 'I₂');
+            // E2
+            drawVector(0.05, params.vSource, colors.Source, 'E₂');
+        }
+
+        function drawWaves(time) {
+            wCtx.clearRect(0,0,320,150);
+            wCtx.strokeStyle = '#d1d9e6';
+            wCtx.beginPath(); wCtx.moveTo(0,75); wCtx.lineTo(320,75); wCtx.stroke();
+
+            const drawSine = (amp, col, phase) => {
+                wCtx.strokeStyle = col; wCtx.lineWidth = 2; wCtx.beginPath();
+                for(let x=0; x<320; x++) {
+                    const y = 75 + Math.sin(x*0.06 + time*params.freq*0.1 + phase) * amp;
+                    if(x===0) wCtx.moveTo(x,y); else wCtx.lineTo(x,y);
+                }
+                wCtx.stroke();
+            };
+            drawSine(50, colors.Source, 0); // E2
+            drawSine((results.v2/params.vSource)*50, colors.V2, 0); // V2
+            drawSine((params.loadLevel/100)*35, colors.I2, -results.phi); // I2
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if(!params.paused) {
+                const dt = clock.getDelta();
+                const time = clock.getElapsedTime();
+                calculateElectricals();
+                drawPhasors();
+                drawWaves(time);
+
+                // Flux Logic
+                fluxParticles.forEach(p => {
+                    p.t += dt * (params.freq/60) * 0.4;
+                    if(p.t > 1) p.t = 0;
+                    let x, y;
+                    if (p.t < 0.25) { x=-2.5; y=-2.5+(p.t/0.25)*5; }
+                    else if (p.t < 0.5) { x=-2.5+((p.t-0.25)/0.25)*5; y=2.5; }
+                    else if (p.t < 0.75) { x=2.5; y=2.5-((p.t-0.5)/0.25)*5; }
+                    else { x=2.5-((p.t-0.75)/0.25)*5; y=-2.5; }
+                    p.mesh.position.set(x, y, 0);
+                    p.mesh.visible = params.showFlux && results.v2 > 0;
+                });
+            }
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        function setupGUI() {
+            const gui = new GUI();
+            const l = gui.addFolder('Load Settings');
+            l.add(params, 'loadType', ['Resistive', 'Inductive', 'Capacitive']).onChange(v => {
+                document.getElementById('load-label').innerText = "LOAD: " + v.toUpperCase();
+                document.getElementById('load-label').className = v === 'Resistive' ? 'res-text' : (v === 'Inductive' ? 'ind-text' : 'cap-text');
+                loadBlock.material.color.set(colors[v]);
+                if(v === 'Resistive') params.powerFactor = 1.0;
+            });
+            l.add(params, 'loadLevel', 0, 120).name('Load (%)');
+            l.add(params, 'powerFactor', 0.1, 1.0).name('Power Factor');
+            
+            const t = gui.addFolder('Transformer');
+            t.add(params, 'req', 0.1, 5).name('Req (Ω)');
+            t.add(params, 'xeq', 0.1, 10).name('Xeq (Ω)');
+            
+            gui.add(params, 'paused').name('Pause Lab');
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
